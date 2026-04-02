@@ -1,0 +1,221 @@
+import torch
+import numpy as np
+import warnings
+import random
+from mp_api.client import MPRester
+from pymatgen.io.ase import AseAtomsAdaptor
+from pymatgen.core.surface import SlabGenerator
+from ase.constraints import FixAtoms
+from ase.optimize import FIRE
+from mace.calculators import mace_mp
+from chgnet.model.model import CHGNet
+from chgnet.model.dynamics import CHGNetCalculator
+
+# 불필요한 경고 무시
+warnings.filterwarnings("ignore")
+
+# ==============================================================================
+# [설정] 유저 API 키
+# ==============================================================================
+MP_API_KEY = "2EWXF0sztxV3v4FngKiZYNljuNdJ40Ks"
+
+# ==============================================================================
+# [Engine] 듀얼 AI 엔진 로딩 (Float64 - 정밀도 통일)
+# ==============================================================================
+print("\n>>> ⚙️ 듀얼 AI 엔진(Dual-Engine) 로딩 중...")
+
+# 0. PyTorch 기본 타입을 Float64로 고정 (필수)
+torch.set_default_dtype(torch.float64)
+
+# 1. MACE (Main Engine)
+if 'calc_mace' not in locals():
+    # default_dtype="float64" 명시
+    calc_mace = mace_mp(model="small", dispersion=False, default_dtype="float64", device='cpu')
+    print("   ✅ [Engine 1] MACE Ready (Float64)")
+
+# 2. CHGNet (Verifier)
+if 'calc_chg' not in locals():
+    chgnet_model = CHGNet.load()
+    chgnet_model = chgnet_model.to('cpu')
+    # 모델 가중치를 강제로 Double(float64)로 변환
+    chgnet_model = chgnet_model.double()
+    calc_chg = CHGNetCalculator(model=chgnet_model)
+    print("   ✅ [Engine 2] CHGNet Ready (Float64)")
+
+# ==============================================================================
+# [Core] 범용 + 도핑 지원 분석기
+# ==============================================================================
+class UltimateAnalyzer:
+    def __init__(self, api_key):
+        self.api_key = api_key
+
+    def get_structure_from_mp(self, formula):
+        """MP API 구조 검색"""
+        print(f"   📡 Materials Project 검색 중: {formula}...")
+        try:
+            with MPRester(self.api_key) as mpr:
+                # sort_fields 제거 -> fields에 energy_above_hull 추가
+                docs = mpr.materials.summary.search(
+                    formula=formula, 
+                    fields=["structure", "material_id", "is_stable", "energy_above_hull"]
+                )
+                if not docs: return None, "검색 결과 없음"
+                
+                # 안정성 순 정렬 (Hull Energy 오름차순)
+                docs.sort(key=lambda x: x.energy_above_hull)
+                best_doc = docs[0]
+                
+                print(f"   ✅ 구조 확보: {best_doc.material_id} (Stable: {best_doc.is_stable})")
+                return best_doc.structure, best_doc.material_id
+        except Exception as e:
+            return None, str(e)
+
+    def build_slab(self, pmg_structure):
+        """표면(Slab) 생성"""
+        try:
+            # (1,1,1) 면 절단
+            slab_gen = SlabGenerator(pmg_structure, miller_index=(1, 1, 1), 
+                                     min_slab_size=8.0, min_vacuum_size=10.0, center_slab=True)
+            slabs = slab_gen.get_slabs()
+            if not slabs: return None
+            return AseAtomsAdaptor.get_atoms(slabs[0])
+        except:
+            return None
+
+    def apply_doping(self, atoms, dopant_str):
+        """도핑 적용 (예: 'Mn 0.1')"""
+        try:
+            target_elem, ratio_str = dopant_str.strip().split()
+            ratio = float(ratio_str)
+        except:
+            print("   ⚠️ 도핑 포맷 오류. 원본으로 진행합니다.")
+            return atoms
+
+        symbols = atoms.get_chemical_symbols()
+        # 금속 원소 식별
+        non_metals = ['O', 'H', 'C', 'N', 'S', 'F', 'Cl', 'P']
+        metals = [s for s in symbols if s not in non_metals]
+        
+        if not metals:
+            print("   ⚠️ 치환할 금속이 없습니다.")
+            return atoms
+            
+        # 가장 많은 금속을 Host로 선정
+        from collections import Counter
+        host_symbol = Counter(metals).most_common(1)[0][0]
+        
+        target_indices = [i for i, s in enumerate(symbols) if s == host_symbol]
+        n_targets = len(target_indices)
+        n_dope = int(n_targets * ratio)
+        if n_dope < 1: n_dope = 1 
+
+        change_indices = random.sample(target_indices, n_dope)
+        for idx in change_indices:
+            symbols[idx] = target_elem
+        
+        atoms.set_chemical_symbols(symbols)
+        print(f"   🧪 [Doping] {host_symbol} → {target_elem} 치환 완료 ({n_dope}/{n_targets} sites)")
+        return atoms
+
+    def run_simulation(self, user_input):
+        # 0. 입력 파싱
+        if "+" in user_input:
+            formula, dopant_info = user_input.split("+")
+            formula = formula.strip()
+            dopant_info = dopant_info.strip()
+        else:
+            formula = user_input.strip()
+            dopant_info = None
+
+        print(f"\n🧪 [분석 시작] Target: {formula}")
+        
+        # 1. 구조 가져오기
+        pmg_struct, msg = self.get_structure_from_mp(formula)
+        if pmg_struct is None:
+            print(f"   ❌ {msg}"); return
+        
+        # 2. Slab 생성
+        slab = self.build_slab(pmg_struct)
+        if slab is None:
+            print("   ❌ Slab 생성 실패"); return
+            
+        # 3. 도핑 적용
+        if dopant_info:
+            slab = self.apply_doping(slab, dopant_info)
+
+        # 바닥 고정 (Constraints)
+        min_z = np.min(slab.positions[:, 2])
+        max_z = np.max(slab.positions[:, 2])
+        fixed_mask = [atom.z < (min_z + (max_z - min_z) * 0.4) for atom in slab]
+        slab.set_constraint(FixAtoms(mask=fixed_mask))
+
+        # --- Phase 1: Clean Surface ---
+        print("   ⚙️ (1/2) Clean Surface 구조 최적화...", end="\r")
+        slab.calc = calc_mace
+        opt = FIRE(slab, logfile=None)
+        try:
+            opt.run(fmax=0.05, steps=50)
+            E_clean_mace = slab.get_potential_energy()
+        except Exception as e:
+            print(f"   ❌ MACE 최적화 실패: {e}"); return
+
+        # CHGNet Check
+        slab.calc = calc_chg
+        E_clean_chg = slab.get_potential_energy()
+
+        # --- Phase 2: *O Adsorption ---
+        print("   ⚙️ (2/2) *O 흡착 에너지 계산 중...     ", end="\r")
+        slab_ads = slab.copy()
+        
+        # Active Site (가장 높은 금속)
+        metal_indices = [a.index for a in slab if a.symbol not in ['O', 'H', 'C', 'N', 'S']]
+        if not metal_indices: metal_indices = range(len(slab))
+        top_idx = max(metal_indices, key=lambda i: slab.positions[i, 2])
+        
+        # 산소 추가
+        slab_ads.append('O')
+        slab_ads.positions[-1] = slab_ads.positions[top_idx] + [0, 0, 1.80]
+        
+        # MACE Opt
+        slab_ads.calc = calc_mace
+        opt_ads = FIRE(slab_ads, logfile=None)
+        try:
+            opt_ads.run(fmax=0.05, steps=50)
+            E_ads_mace = slab_ads.get_potential_energy()
+        except:
+            print("   ❌ 흡착 최적화 실패"); return
+
+        # CHGNet Check
+        slab_ads.calc = calc_chg
+        E_ads_chg = slab_ads.get_potential_energy()
+
+        # --- Phase 3: 결과 ---
+        BE_mace = E_ads_mace - E_clean_mace
+        BE_chg = E_ads_chg - E_clean_chg
+        diff = abs(BE_mace - BE_chg)
+        active_element = slab[top_idx].symbol
+        
+        print("\n" + "="*60)
+        print(f"   📊 FINAL REPORT: {formula} " + (f"(+ {dopant_info})" if dopant_info else ""))
+        print("="*60)
+        print(f"   Active Site: {active_element}")
+        print(f"   --------------------------------------------------")
+        print(f"   [Binding Energy (*O)]")
+        print(f"     MACE   : {BE_mace:.3f} eV")
+        print(f"     CHGNet : {BE_chg:.3f} eV")
+        print(f"   --------------------------------------------------")
+        print(f"   🔮 신뢰도 오차(Diff): {diff:.3f} eV")
+        
+        if diff < 0.3: 
+            print("   ✅ [Reliable] 결과 신뢰 가능")
+        else: 
+            print("   ⚠️ [Check Required] 모델 간 의견 차이 발생")
+        print("="*60 + "\n")
+
+# 실행 루프 (Interactive Loop 복구됨)
+app = UltimateAnalyzer(MP_API_KEY)
+while True:
+    print("💡 팁: '물질' 또는 '물질 + 원소 비율' 입력 (예: RuO2 + Mn 0.1)")
+    tgt = input("🧪 분석할 물질 입력 [q 종료]: ")
+    if tgt.lower() == 'q': break
+    app.run_simulation(tgt)

@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "RuO2 OER Analysis",
+      "runtimeExecutable": "C:\\Windows\\py.exe",
+      "runtimeArgs": ["-3.9", "RuO2_OER/ruo2_oer_analysis.py"],
+      "port": null
+    },
+    {
+      "name": "Catalyst Calculation",
+      "runtimeExecutable": "C:\\Windows\\py.exe",
+      "runtimeArgs": ["-3.9", "Catalyst calculation"],
+      "port": null
+    }
+  ]
+}
